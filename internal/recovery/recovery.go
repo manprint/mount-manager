@@ -48,22 +48,24 @@ func New(cfg *config.Config, d Deps) *Recoverer {
 // connection before each detach attempt. A foreign mount (fstype other than
 // cfg.ExpectedFSType) is never touched [I-2]: if one sits on top of an
 // expected mount, CleanupMount refuses; if it only sits underneath (e.g.
-// mount_path is itself a bind mount), there is nothing left to clean.
-func (r *Recoverer) CleanupMount(ctx context.Context, abort bool) error {
+// mount_path is itself a bind mount), there is nothing left to clean. It
+// reports whether a detach was performed.
+func (r *Recoverer) CleanupMount(ctx context.Context, abort bool) (bool, error) {
+	detached := false
 	for i := 0; i < maxDetach; i++ {
 		if err := ctx.Err(); err != nil {
-			return err
+			return detached, err
 		}
 		entries, err := r.d.Mounts()
 		if err != nil {
-			return fmt.Errorf("read mountinfo: %w", err)
+			return detached, fmt.Errorf("read mountinfo: %w", err)
 		}
 		top, ok := mountinfo.Top(entries, r.cfg.MountPath)
 		if !ok || !r.hasExpected(entries) {
-			return nil
+			return detached, nil
 		}
 		if top.FSType != r.cfg.ExpectedFSType {
-			return fmt.Errorf("refusing to unmount %s: fstype %s is not %s", r.cfg.MountPath, top.FSType, r.cfg.ExpectedFSType)
+			return detached, fmt.Errorf("refusing to unmount %s: fstype %s is not %s", r.cfg.MountPath, top.FSType, r.cfg.ExpectedFSType)
 		}
 		if abort {
 			if err := r.d.Abort(top.Dev()); err != nil {
@@ -71,18 +73,19 @@ func (r *Recoverer) CleanupMount(ctx context.Context, abort bool) error {
 			}
 		}
 		if err := r.d.Detach(r.cfg.MountPath); err != nil {
-			return err
+			return detached, err
 		}
+		detached = true
 	}
 
 	entries, err := r.d.Mounts()
 	if err != nil {
-		return fmt.Errorf("read mountinfo: %w", err)
+		return detached, fmt.Errorf("read mountinfo: %w", err)
 	}
 	if r.hasExpected(entries) {
-		return fmt.Errorf("mount %s still present after %d detach attempts", r.cfg.MountPath, maxDetach)
+		return detached, fmt.Errorf("mount %s still present after %d detach attempts", r.cfg.MountPath, maxDetach)
 	}
-	return nil
+	return detached, nil
 }
 
 // hasExpected reports whether any mount at cfg.MountPath has the expected
@@ -103,7 +106,7 @@ func (r *Recoverer) Recover(ctx context.Context, attempt int, abortFirst bool) e
 		return ctx.Err()
 	}
 	r.d.Log.Info("recovery: pre-down cleanup", "attempt", attempt)
-	if err := r.CleanupMount(ctx, abortFirst); err != nil {
+	if _, err := r.CleanupMount(ctx, abortFirst); err != nil {
 		return fmt.Errorf("pre-down cleanup: %w", err)
 	}
 
@@ -129,7 +132,7 @@ func (r *Recoverer) Recover(ctx context.Context, attempt int, abortFirst bool) e
 		return ctx.Err()
 	}
 	r.d.Log.Info("recovery: post-down cleanup", "attempt", attempt)
-	if err := r.CleanupMount(ctx, true); err != nil {
+	if _, err := r.CleanupMount(ctx, true); err != nil {
 		return fmt.Errorf("post-down cleanup: %w", err)
 	}
 

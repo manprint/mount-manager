@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"mount-manager/internal/config"
 )
@@ -217,5 +219,94 @@ func TestShutdownSignals(t *testing.T) {
 	defer signal.Reset(syscall.SIGHUP)
 	if slices.Contains(shutdownSignals(), os.Signal(syscall.SIGHUP)) {
 		t.Fatalf("shutdownSignals() includes SIGHUP while it is ignored (nohup)")
+	}
+}
+
+// fakeDockerEnv writes a config whose docker_binary is a script running body,
+// with the exec and HTTP checks off. The script first writes its PID to the
+// returned pid file.
+func fakeDockerEnv(t *testing.T, body string, extraYAML string) (cfgPath, pidFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	composeFile := filepath.Join(dir, "compose.yml")
+	if err := os.WriteFile(composeFile, []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pidFile = filepath.Join(dir, "docker.pid")
+	docker := filepath.Join(dir, "docker")
+	script := "#!/bin/sh\necho $$ > " + pidFile + ".tmp && mv " + pidFile + ".tmp " + pidFile + "\n" + body + "\n"
+	if err := os.WriteFile(docker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "mount_path: " + filepath.Join(dir, "mnt") + "\n" +
+		"compose_file: " + composeFile + "\n" +
+		"docker_binary: " + docker + "\n" +
+		"checks:\n  http:\n    url: \"\"\n" + extraYAML
+	cfgPath = filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cfgPath, pidFile
+}
+
+// runUntilSignal runs args, sends sig to this process once the fake docker
+// has started and returns the exit code and the docker PID.
+func runUntilSignal(t *testing.T, args []string, pidFile string, sig syscall.Signal) (code int, stderr string, dockerPID int) {
+	t.Helper()
+	var stdout, errBuf bytes.Buffer
+	done := make(chan int, 1)
+	go func() { done <- run(args, &stdout, &errBuf) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			if _, err := fmt.Sscan(string(b), &dockerPID); err == nil {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake docker not started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := syscall.Kill(os.Getpid(), sig); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case code = <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("%v did not return after %v", args, sig)
+	}
+	return code, errBuf.String(), dockerPID
+}
+
+func TestCheckCommandInterruptedKillsDocker(t *testing.T) {
+	cfgPath, pidFile := fakeDockerEnv(t, "exec sleep 30", "")
+	code, stderr, pid := runUntilSignal(t, []string{"check", "--config", cfgPath}, pidFile, syscall.SIGINT)
+	if code != 130 || !strings.Contains(stderr, "interrupted") {
+		t.Fatalf("exit code = %d, stderr = %q; want 130, interrupted", code, stderr)
+	}
+	// The runner reaps the killed leader before Run returns.
+	if err := syscall.Kill(pid, 0); err == nil {
+		t.Fatalf("docker command (pid %d) still running after check returned", pid)
+	}
+}
+
+func TestRunCommandWarnsExecDisabledAndStops(t *testing.T) {
+	cfgPath, pidFile := fakeDockerEnv(t, "exit 0", "")
+	code, stderr, _ := runUntilSignal(t, []string{"run", "--config", cfgPath}, pidFile, syscall.SIGTERM)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr = %q", code, stderr)
+	}
+	if !strings.Contains(stderr, "checks.exec disabled") {
+		t.Fatalf("stderr = %q, want the checks.exec warning", stderr)
+	}
+}
+
+func TestRunCommandNoExecWarningWhenEnabled(t *testing.T) {
+	cfgPath, pidFile := fakeDockerEnv(t, "exit 0", "  exec:\n    service: superdufs\n")
+	code, stderr, _ := runUntilSignal(t, []string{"run", "--config", cfgPath}, pidFile, syscall.SIGTERM)
+	if code != 0 || strings.Contains(stderr, "checks.exec disabled") {
+		t.Fatalf("exit code = %d, stderr = %q; want 0 and no checks.exec warning", code, stderr)
 	}
 }

@@ -18,26 +18,41 @@ Il supervisore (`internal/supervisor`) è una macchina a stati con un solo gorou
   resta in attesa senza mai avviare recovery [I-1]. Se lo stack è avviato ma non sano da almeno
   `startup_grace`, avvia la recovery (copre il boot: `superdufs` ha `restart: always`, `rclone-mount`
   `restart: no`, quindi dopo un riavvio host lo stack può risultare parzialmente su senza essere sano).
-  La grace inizia a contare solo quando nessun container in esecuzione è più in `health=starting`.
+  La grace inizia a contare solo quando nessun container in esecuzione è più in `health=starting`, e
+  non può scadere durante una transizione compose (vedi sotto).
 - **monitoring** — lo stack è sano; i controlli vengono ripetuti ogni `check_interval`. Se lo stack
   torna idle si torna in waiting (evento `stack_stopped`); se un controllo fallisce per
   `failure_threshold` cicli consecutivi si avvia la recovery. Un ciclo fallito mentre un container in
-  esecuzione è in `health=starting` (es. riavviato a mano) non viene contato.
+  esecuzione è in `health=starting` (es. riavviato a mano) o durante una transizione compose non viene
+  contato.
 - **verifying** — dopo un tentativo di recovery, si attende fino a `recovery.verify_timeout` che la
   suite di controlli torni tutta positiva; in caso di successo si torna a monitoring, altrimenti si
   entra in backoff. Se lo stack torna idle (fermato a mano dopo l'`up` della recovery) si torna in
-  waiting (evento `stack_stopped`) senza altri tentativi [I-1].
+  waiting (evento `stack_stopped`) senza altri tentativi [I-1]. Durante una transizione compose il
+  timeout di verifica non scatta.
 - **backoff** — attesa prima del prossimo tentativo di recovery, con durata calcolata dalla formula
   sotto. Scaduta l'attesa la suite di controlli viene rieseguita: se è tutta positiva si torna in
-  monitoring (evento `recovery_succeeded`), se docker non risponde si resta in attesa, altrimenti si
-  ritenta la recovery.
+  monitoring (evento `recovery_succeeded`), se docker non risponde o è in corso un'operazione compose
+  (container in `health=starting`, es. un `up --wait` manuale, o transizione compose) il tentativo è
+  rimandato al controllo successivo, altrimenti si ritenta la recovery.
+
+### Transizione compose
+
+Un servizio senza container mentre un altro container del progetto è in esecuzione è quasi sempre
+un'operazione compose in corso: `docker compose down` rimuove subito `superdufs` (dipendente) e poi
+attende lo stop di `rclone-mount` (fino a `stop_grace_period`). Questi cicli non contano come guasto
+(monitoring), non fanno scadere la grace (waiting) né il timeout di verifica (verifying) e rimandano il
+retry (backoff): la recovery non riavvia uno stack che si sta fermando a mano [I-1]. La tolleranza dura
+al massimo `startup_grace` dall'inizio della transizione: oltre, un container rimosso a mano mentre il
+resto gira è un guasto come gli altri.
 
 ### Stack "idle"
 
 Lo stack è considerato **idle** quando zero container del progetto Compose sono in stato `running`,
 `restarting` o `paused` — questo include sia lo stack mai avviato sia un `docker compose down`/`stop`
 manuale. Con stack idle il supervisore non esegue mai `down`/`up` (invariante I-1); in waiting o
-monitoring lo stato idle riporta (o mantiene) il supervisore in waiting.
+monitoring lo stato idle riporta (o mantiene) il supervisore in waiting. Eccezioni: il backoff (§9) e
+lo stack fermato durante un'indisponibilità di docker (sotto).
 
 ### Docker non raggiungibile
 
@@ -48,6 +63,13 @@ monitoring non conta il ciclo verso `failure_threshold`, in backoff non consuma 
 mai una recovery e non smonta il mount. L'inizio e la fine dell'indisponibilità sono loggati una sola
 volta (`docker unavailable, holding` / `docker available again`). Così, ad esempio, un
 `systemctl stop docker` di manutenzione con lo stack fermo apposta non porta a riavviare lo stack.
+
+Eccezione: se lo stack era su (monitoring o verifying) quando docker è diventato irraggiungibile e al
+ritorno il primo controllo lo trova idle con i container ancora presenti (fermati, non rimossi come
+farebbe un `down`), lo stack è stato fermato dall'indisponibilità e non a mano: tipicamente un riavvio
+del daemon (es. aggiornamento) dopo il quale `superdufs` non riparte perché il bind del mount è stale.
+Il supervisore emette `failure_detected` e avvia la recovery. Un'indisponibilità più breve di
+`check_interval` può non essere osservata (§9).
 
 ### Shutdown
 
@@ -76,7 +98,8 @@ Ad ogni tentativo di recovery (`internal/recovery.Recoverer.Recover`), in ordine
 
 1. **Cleanup pre-down** del mount host: se il guasto rilevato riguarda mount o probe, prima
    dell'unmount si scrive `abort` sulla connessione FUSE (fusectl, directory dal device del mount:
-   `major<<20 | minor`); in ogni caso si esegue il detach lazy (`MNT_DETACH`).
+   `major<<20 | minor`); in ogni caso si esegue il detach lazy (`MNT_DETACH` con `UMOUNT_NOFOLLOW`: un
+   symlink messo al posto dell'ultimo componente del path non viene seguito).
 2. **`docker compose down -t <recovery.down_timeout>`**; se fallisce, fallback a `kill` seguito da
    `down -t 0`.
 3. **Cleanup post-down** del mount host, sempre con abort prima del detach.
@@ -110,12 +133,14 @@ backoff(n) = min(backoff_initial · 2^(n-1), backoff_max)
 In waiting, con stack idle, se il mount è presente in `/proc/self/mountinfo` ma il probe fallisce
 (mount "stale", tipicamente dopo un `docker kill` di `rclone-mount` senza fermare lo stack), il
 supervisore esegue il cleanup (abort + detach) senza avviare lo stack ed emette l'evento
-`stale_mount_cleaned`. Se il cleanup fallisce (es. manager non root) viene ritentato a ogni controllo, ma
-l'errore è loggato solo quando cambia. Motivo: un bind di sorgente stale farebbe fallire il successivo `up` manuale.
+`stale_mount_cleaned` (solo se un detach è stato eseguito davvero). Se il cleanup fallisce (es. manager
+non root) viene ritentato a ogni controllo, ma l'errore è loggato solo quando cambia o quando ricompare
+dopo che il mount non era più stale. Motivo: un bind di sorgente stale farebbe fallire il successivo `up` manuale.
 
 ## 3. Bootstrap compose
 
-`compose.yml` aggiunge, rispetto allo stack di base (I-9, tutte le altre chiavi invariate):
+`compose.yml` aggiunge, rispetto allo stack di base (I-9: le altre chiavi restano invariate, salvo le
+modifiche di robustezza elencate più sotto):
 
 - un `healthcheck` su `rclone-mount`:
   ```
@@ -131,6 +156,26 @@ l'errore è loggato solo quando cambia. Motivo: un bind di sorgente stale farebb
 Non è stata aggiunta alcuna opzione di propagazione dei mount (`:rslave` e simili) al bind di
 `superdufs`: la recovery ricrea sempre `superdufs`, quindi una propagazione aggiuntiva cambierebbe
 semantica senza necessità.
+
+Modifiche di robustezza rispetto allo stack di base (verificate da `TestComposeHardening`):
+
+- **cache VFS persistente**: `--cache-dir=/tmp/rclone` è un bind della directory host `./cache`, quindi
+  le scritture non ancora caricate sul remote sopravvivono alla ricreazione del container (down/up
+  della recovery, `docker kill`, crash) e il nuovo `rclone-mount` le carica all'avvio (e2e E7). Il bind
+  ha `create_host_path: false`: la directory va creata prima del primo `up`, di proprietà dell'utente
+  del container (creata da Docker sarebbe di root e rclone, che gira come `1000:1000`, non potrebbe
+  scriverci); se manca, `up` fallisce con `bind source path does not exist`. Nella directory di
+  `compose.yml`:
+  ```
+  sudo install -d -o 1000 -g 1000 -m 0755 cache
+  ```
+  La cache occupa fino a `--vfs-cache-max-size` (3G, superabile temporaneamente da file aperti o non
+  ancora caricati) sul filesystem della directory di progetto.
+- **immagine rclone fissata** (`rclone/rclone:1.76.0` invece di `latest`): un `up` manuale
+  (`pull_policy: always`) non cambia più versione in modo implicito. Per aggiornare: cambiare il tag,
+  poi `docker compose pull` e `docker compose up -d`.
+- **rotazione dei log di `superdufs`** (`max-size: 10m`, come `rclone-mount`).
+- **`--size-only` non più duplicato** nel comando di `rclone-mount`.
 
 ## 4. Configurazione
 
@@ -157,10 +202,10 @@ espliciti: [`deploy/config.example.yml`](deploy/config.example.yml).
 | `recovery.backoff_initial` | durata | `10s` | Backoff iniziale tra tentativi di recovery. |
 | `recovery.backoff_max` | durata | `5m` | Backoff massimo tra tentativi di recovery. |
 | `checks.canary` | stringa (path relativo) | `""` | Nome file relativo dentro il mount che deve esistere; vuoto disabilita il controllo canary. Non può uscire dal mount (`..` o prefisso `../`). |
-| `checks.http.url` | stringa (URL) | `""` | URL del check HTTP opzionale (C4); vuoto lo disabilita. |
+| `checks.http.url` | stringa (URL) | `""` | URL del check HTTP opzionale (C4); vuoto lo disabilita. Gli errori del check (log ed eventi) non riportano l'URL. |
 | `checks.http.timeout` | durata | `5s` | Timeout della richiesta HTTP del check. |
 | `checks.http.accept_status` | lista di interi | `[200, 401, 403]` | Codici di stato HTTP considerati sani (superdufs anonimo risponde 401, D17); non può essere vuota se `checks.http.url` è impostato. |
-| `checks.exec.service` | stringa | `""` | Servizio compose del check exec (C5): `ls` viene eseguito con `docker exec` nel container in esecuzione del servizio (nome preso da `docker compose ps`); vuoto lo disabilita. |
+| `checks.exec.service` | stringa | `""` | Servizio compose del check exec (C5): `ls` viene eseguito con `docker exec` nel container in esecuzione del servizio (nome preso da `docker compose ps`); vuoto lo disabilita, con un warning all'avvio di `run`: è l'unico controllo che rileva un container che vede il mount stale (es. `superdufs` dopo un riavvio del solo `rclone-mount`). |
 | `checks.exec.path` | stringa (path assoluto) | `/data` (se `checks.exec.service` è impostato) | Path assoluto dentro il container del servizio exec da controllare. |
 | `checks.exec.timeout` | durata | `10s` | Timeout del comando `exec` del check. |
 | `webhook.url` | stringa (URL) | `""` | URL che riceve le notifiche JSON; vuoto disabilita il webhook. |
@@ -207,6 +252,7 @@ mount-manager version
   | `1` | almeno un controllo fallisce, stack non idle (`status: failing`) |
   | `2` | stack idle (`status: idle`) |
   | `3` | errore di configurazione o di uso (config non valida, flag errati) |
+  | `130` | interrotto da `SIGINT`/`SIGTERM`: i comandi docker in corso vengono terminati; un secondo segnale chiude subito il processo |
 - **`probe`** (comando interno) — controlla un mount point in questo stesso processo e stampa il
   risultato in JSON su stdout; usato da `run`/`check` come subprocess a vita breve (con timeout),
   in modo che un mount bloccato non blocchi mai il processo principale (I-3, I-7). Flag mancanti o
@@ -220,7 +266,7 @@ nessun retry; errori solo loggati) come richiesta HTTP POST con corpo JSON e gli
 `webhook.headers`. I redirect non vengono seguiti (un POST rediretto diventerebbe GET e l'evento andrebbe
 perso): una risposta 3xx è loggata come consegna fallita. Gli errori loggati non riportano mai l'URL,
 che spesso contiene il segreto del webhook nel path o nella query (lo stesso vale per gli errori di
-validazione di `webhook.url` e `checks.http.url`).
+validazione di `webhook.url` e `checks.http.url` e per gli errori del check HTTP).
 
 Eventi (`internal/notify`):
 
@@ -230,7 +276,7 @@ Eventi (`internal/notify`):
 | `waiting` | all'avvio, subito dopo `startup` (il ritorno in waiting da monitoring emette `stack_stopped`). |
 | `stack_up` | quando lo stack passa da waiting a monitoring (tutti i controlli positivi). |
 | `stack_stopped` | quando, in monitoring o in verifying, lo stack torna idle (si torna in waiting; in verifying `attempt` riporta il tentativo interrotto). |
-| `failure_detected` | quando scatta la recovery (soglia fallimenti in monitoring o grace scaduta in waiting). |
+| `failure_detected` | quando scatta la recovery (soglia fallimenti in monitoring, grace scaduta in waiting, o stack fermato durante un'indisponibilità di docker, §2). |
 | `recovery_started` | a ogni tentativo di recovery avviato. |
 | `recovery_succeeded` | quando, in verifying (o allo scadere del backoff), la suite di controlli torna positiva. |
 | `recovery_failed` | quando la recovery fallisce o il timeout di verifica scade. |
@@ -245,7 +291,7 @@ Esempio di payload:
   "timestamp": "2026-09-24T10:15:32.123456789Z",
   "host": "storage01",
   "mount_path": "/opt/rclone-stack/mymount",
-  "detail": "probe: probe timeout after 10s; http: context deadline exceeded",
+  "detail": "probe: probe timeout after 10s; http: Get: context deadline exceeded",
   "attempt": 1
 }
 ```
@@ -269,7 +315,7 @@ L'installazione è manuale; non esiste un installer automatico.
    curl -fsSLO https://github.com/manprint/mount-manager/releases/download/v1.1.2/mount-manager-linux-amd64
    curl -fsSLO https://github.com/manprint/mount-manager/releases/download/v1.1.2/SHA256SUMS
    sha256sum --ignore-missing -c SHA256SUMS
-   mv mount-manager-linux-amd64 bin/mount-manager
+   mkdir -p bin && mv mount-manager-linux-amd64 bin/mount-manager
    ```
    oppure compilandolo (Go 1.27; con `GOTOOLCHAIN=auto` il comando `go` scarica da solo la toolchain
    `go1.27.4` indicata in `go.mod`):
@@ -335,8 +381,8 @@ Precondizioni per gli e2e (non-root e root):
 
 - lo stack di produzione è fermo: nessun container `rclone-mount` o `superdufs` esistente (`docker ps -a`);
 - la porta `127.0.0.1:5000` è libera;
-- le immagini `rclone/rclone:latest` e `fabiop85/superdufs:v1.6.1` sono presenti (o scaricabili: il test le
-  scarica automaticamente se mancano);
+- le immagini di `compose.yml` (`rclone/rclone:1.76.0`, `fabiop85/superdufs:v1.6.1`) sono presenti (o
+  scaricabili: il test le scarica automaticamente se mancano);
 - la work dir `test/e2e/.work` sta su un mount con propagazione `shared` (il bind di `rclone-mount` usa
   `rshared`; altrimenti docker risponde `... is mounted on ... but it is not a shared mount`). Se il
   filesystem del repository è `private` (`findmnt -o TARGET,PROPAGATION -T test/e2e/.work`):
@@ -368,6 +414,9 @@ Scenari root:
   all'avvio del manager il mount stale viene ripulito senza avviare lo stack (D14, I-1).
 - `TestE2E_PartialStackAfterBootRecovers` (E6) — `rclone-mount` fermato manualmente mentre `superdufs`
   resta su (stato tipico post-boot): il manager avvia la recovery dopo `startup_grace`.
+- `TestE2E_PendingUploadSurvivesRecovery` (E7) — un file scritto nel mount e `docker kill rclone-mount`
+  prima del write-back (5s): dopo la recovery il file arriva sul remote, perché la cache VFS (`./cache`)
+  sopravvive al down/up.
 
 Garanzia I-6: tutti gli e2e (root e non-root) usano solo un remote `alias` locale generato in una work
 dir isolata (`test/e2e/.work/<test>-<timestamp>`), con contenuti fittizi (`canary.txt`,
@@ -377,13 +426,12 @@ montata.
 ## 9. Limiti noti
 
 - **`--pull never` richiede immagini locali**: ogni `up` eseguito dalla recovery usa `--pull never`
-  (D7, I-5); se le immagini `rclone/rclone:latest` o `fabiop85/superdufs:v1.6.1` non sono già presenti
-  sullo host, la recovery fallisce e ritenta all'infinito con backoff crescente finché le immagini non
+  (D7, I-5); se le immagini di `compose.yml` non sono già presenti sullo host, la recovery fallisce e ritenta all'infinito con backoff crescente finché le immagini non
   vengono scaricate manualmente.
 - **`down` manuale durante backoff viene ripristinato**: in backoff lo stack può essere fermo per
   colpa della recovery stessa (`down` riuscito, `up` fallito), quindi lo stato idle non è distinguibile
-  da un arresto manuale e il tentativo successivo esegue comunque `down`/`up` (salvo docker non
-  raggiungibile, vedi §2). Per fermare davvero lo stack, fermare prima il servizio `mount-manager`.
+  da un arresto manuale e il tentativo successivo esegue comunque `down`/`up` (rimandato solo finché il
+  `down` è in corso o docker non risponde, vedi §2). Per fermare davvero lo stack, fermare prima il servizio `mount-manager`.
   In verifying invece l'`up` è riuscito: uno stack idle è stato fermato a mano e viene rispettato.
 - **Variabili di `compose.yml` (`DUFS_UID`, `DUFS_GID`)**: `docker compose` dà precedenza alle
   variabili della shell rispetto a `.env`, e la recovery gira con l'ambiente del servizio systemd, non
@@ -396,10 +444,17 @@ montata.
   fermo; al riavvio il manager lo vede idle e, per I-1, non lo rialza. L'evento `shutdown` lo segnala
   (`detail` "signal received during recovery …"); in quel caso avviare lo stack a mano
   (`docker compose up -d`).
-- **Upload pendenti nella cache VFS persi al down/up**: i dati non ancora caricati nella cache VFS di
-  rclone (`--vfs-cache-mode=full`, `--cache-dir=/tmp/rclone` nel container, non montata come volume)
-  vengono persi quando la recovery esegue `down`/`up`, perché il container viene ricreato. È una
-  conseguenza intrinseca del ciclo down/up richiesto per la recovery.
+- **Upload pendenti**: le scritture non ancora caricate restano nella cache VFS su host (`./cache`, §3)
+  e vengono caricate al successivo avvio di `rclone-mount`; si perdono solo se `./cache` viene svuotata
+  o rimossa prima di quell'avvio (`docker compose down` non la tocca).
+- **Indisponibilità di docker non osservata**: lo stack fermato da un'indisponibilità di docker viene
+  rialzato solo se almeno un controllo l'ha osservata (§2); un riavvio del daemon più breve di
+  `check_interval` può cadere tra due controlli: lo stack risulta allora fermato a mano e resta fermo
+  (evento `stack_stopped`).
+- **`docker compose stop` manuale**: a differenza di `down` non rimuove i container, quindi non è una
+  transizione compose (§2): se `rclone-mount` impiega più di (`failure_threshold`−1)·`check_interval`
+  a fermarsi dopo `superdufs`, la recovery può partire. Per fermare lo stack usare `down` (o fermare
+  prima `mount-manager`).
 - **`superdufs` con `restart: always`**: dopo un riavvio host, `superdufs` può ripartire da solo mentre
   `rclone-mount` (`restart: no`) resta fermo; questo stato viene gestito dal `startup_grace` in waiting,
   non da logica dedicata al boot.

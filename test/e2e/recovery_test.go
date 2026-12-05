@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -72,6 +74,60 @@ func TestE2E_KillRcloneRecovers(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("GET http://127.0.0.1:5000/ status = %d, want %d", resp.StatusCode, http.StatusUnauthorized)
+	}
+}
+
+// TestE2E_PendingUploadSurvivesRecovery (E7): a file written through the
+// mount and not yet uploaded (rclone --vfs-write-back, 5s) when rclone dies
+// stays in the host VFS cache (./cache) across the recovery down/up and is
+// uploaded by the new rclone.
+func TestE2E_PendingUploadSurvivesRecovery(t *testing.T) {
+	requireRoot(t)
+	e := newEnv(t)
+	writeManagerConfig(e, nil)
+
+	compose(e, 3*time.Minute, "up", "-d", "--pull", "never", "--wait", "--wait-timeout", "120")
+	startManager(e)
+	e.hook.waitEvent("stack_up", 0, 60*time.Second)
+
+	remoteFile := filepath.Join(e.work, "config", "e2e-remote", "pending.txt")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	out, err := exec.CommandContext(ctx, "docker", "exec", "rclone-mount", "sh", "-c",
+		"echo pending > /mnt/mount/pending.txt").CombinedOutput()
+	if err == nil {
+		out, err = exec.CommandContext(ctx, "docker", "kill", "rclone-mount").CombinedOutput()
+	}
+	cancel()
+	if err != nil {
+		t.Fatalf("write + docker kill rclone-mount: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(remoteFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat %s before recovery = %v, want not exist (upload must still be pending)", remoteFile, err)
+	}
+	// The cache layout depends on the backend (the alias resolves to local).
+	cached := false
+	_ = filepath.WalkDir(filepath.Join(e.work, "cache", "vfs"), func(_ string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == "pending.txt" {
+			cached = true
+		}
+		return nil
+	})
+	if !cached {
+		t.Fatalf("pending.txt not in the host VFS cache %s", filepath.Join(e.work, "cache", "vfs"))
+	}
+
+	e.hook.waitEvent("recovery_succeeded", 0, 180*time.Second)
+
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		data, err := os.ReadFile(remoteFile)
+		if err == nil && string(data) == "pending\n" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending upload not on the remote after recovery: %q, %v", data, err)
+		}
+		time.Sleep(time.Second)
 	}
 }
 

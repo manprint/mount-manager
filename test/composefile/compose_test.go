@@ -146,8 +146,8 @@ func TestComposeUnchangedFields(t *testing.T) {
 	}
 
 	rcloneCommand := asSlice(t, rclone["command"], "services.rclone-mount.command")
-	if len(rcloneCommand) != 30 {
-		t.Fatalf("services.rclone-mount.command length = %d, want 30", len(rcloneCommand))
+	if len(rcloneCommand) != 29 {
+		t.Fatalf("services.rclone-mount.command length = %d, want 29", len(rcloneCommand))
 	}
 	wantFirst := []string{"--config=/config/rclone.conf", "mount", "remote:/", "/mnt/mount"}
 	for i, want := range wantFirst {
@@ -164,5 +164,62 @@ func TestComposeUnchangedFields(t *testing.T) {
 	ports := asSlice(t, superdufs["ports"], "services.superdufs.ports")
 	if len(ports) != 1 || ports[0] != "5000:5000" {
 		t.Fatalf("services.superdufs.ports = %v, want [5000:5000]", ports)
+	}
+}
+
+// TestComposeHardening covers the changes to the base stack beyond the
+// bootstrap: pinned images, persistent VFS cache, log rotation, no
+// duplicated rclone flags.
+func TestComposeHardening(t *testing.T) {
+	svc := services(t, loadCompose(t))
+	rclone := asMap(t, svc["rclone-mount"], "services.rclone-mount")
+
+	for _, name := range []string{"rclone-mount", "superdufs"} {
+		s := asMap(t, svc[name], "services."+name)
+		image, _ := s["image"].(string)
+		i := strings.LastIndex(image, ":")
+		if i < 0 || strings.Contains(image[i:], "/") || image[i+1:] == "latest" {
+			t.Fatalf("services.%s.image = %q, want a pinned tag (not latest)", name, image)
+		}
+		logging := asMap(t, s["logging"], "services."+name+".logging")
+		opts := asMap(t, logging["options"], "services."+name+".logging.options")
+		if opts["max-size"] != "10m" {
+			t.Fatalf("services.%s.logging.options.max-size = %v, want 10m", name, opts["max-size"])
+		}
+	}
+
+	command := asSlice(t, rclone["command"], "services.rclone-mount.command")
+	seen := map[string]bool{}
+	cacheDir := ""
+	for _, a := range command {
+		arg, _ := a.(string)
+		if seen[arg] {
+			t.Fatalf("services.rclone-mount.command repeats %q", arg)
+		}
+		seen[arg] = true
+		if v, ok := strings.CutPrefix(arg, "--cache-dir="); ok {
+			cacheDir = v
+		}
+	}
+	if cacheDir == "" {
+		t.Fatalf("services.rclone-mount.command has no --cache-dir")
+	}
+
+	// The cache dir must be a host bind that compose does not create (it
+	// would be root-owned, and rclone runs as 1000:1000).
+	found := false
+	for _, v := range asSlice(t, rclone["volumes"], "services.rclone-mount.volumes") {
+		m, ok := v.(map[string]any)
+		if !ok || m["target"] != cacheDir {
+			continue
+		}
+		found = true
+		bind := asMap(t, m["bind"], "cache volume bind")
+		if m["type"] != "bind" || m["source"] != "./cache" || bind["create_host_path"] != false {
+			t.Fatalf("cache volume = %v, want bind ./cache with create_host_path false", m)
+		}
+	}
+	if !found {
+		t.Fatalf("services.rclone-mount.volumes has no volume for --cache-dir=%s", cacheDir)
 	}
 }

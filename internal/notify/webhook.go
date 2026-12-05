@@ -134,7 +134,8 @@ func (w *Webhook) Dropped() int64 {
 }
 
 // RedactURL drops the URL from a *url.Error, keeping the operation and the
-// cause: webhook URLs often carry their secret in the path or query.
+// cause: webhook and HTTP check URLs may carry secrets (userinfo, path or
+// query).
 func RedactURL(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {

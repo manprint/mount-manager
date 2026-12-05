@@ -20,6 +20,7 @@ import (
 	"mount-manager/internal/compose"
 	"mount-manager/internal/config"
 	"mount-manager/internal/mountinfo"
+	"mount-manager/internal/notify"
 	"mount-manager/internal/probe"
 )
 
@@ -53,7 +54,15 @@ type Report struct {
 	// start phase (health=starting), which Docker bounds by start_period and
 	// retries: a `docker compose up --wait` may still be in progress.
 	Starting bool
-	Failures []Failure
+	// Transition is set when a service has no container while another
+	// container of the project is running: compose removes containers one
+	// service at a time (`down` removes the dependents first), so this is
+	// usually a compose operation in progress.
+	Transition bool
+	// Containers counts the project's containers in any state; a manual
+	// `down` removes them, a stop (or a docker daemon restart) does not.
+	Containers int
+	Failures   []Failure
 }
 
 // Summary renders a short, human-readable status.
@@ -111,7 +120,8 @@ func New(cfg *config.Config, d Deps) *Checker {
 
 // Evaluate runs the health-check suite in the mandatory order:
 //  1. C1 mount presence/type (mountinfo)
-//  2. C3 compose services/ps, running count, idle, per-service container checks
+//  2. C3 compose ps, running count, idle; when not idle, the (cached)
+//     services list and the per-service container checks
 //  3. idle short-circuit: if idle, probe with an empty canary to detect a
 //     stale mount and return immediately (C2, C4, C5 are skipped)
 //  4. C2 probe with the configured canary
@@ -133,25 +143,13 @@ func (c *Checker) Evaluate(ctx context.Context) Report {
 		r.MountPresent = true
 	}
 
-	// 2. C3: compose services + ps, running count, idle, per-service checks.
-	// Any docker error leaves Idle false, so PS is skipped when Services fails.
-	var dockerErr error
-	if c.services == nil {
-		svcs, err := c.d.Compose.Services(ctx)
-		if err != nil {
-			dockerErr = err
-		} else if len(svcs) > 0 {
-			c.services = svcs
-		}
-	}
-
-	var containers []compose.Container
+	// 2. C3: compose ps, running count, idle, then per-service checks. An
+	// idle stack needs no services list, so `compose config` runs only while
+	// something is running (and the list is not cached). Any docker error
+	// leaves Idle false.
+	containers, dockerErr := c.d.Compose.PS(ctx)
 	if dockerErr == nil {
-		containers, dockerErr = c.d.Compose.PS(ctx)
-	}
-	if dockerErr != nil {
-		r.Failures = append(r.Failures, Failure{"docker", dockerErr.Error()})
-	} else {
+		r.Containers = len(containers)
 		running := 0
 		for _, ct := range containers {
 			switch ct.State {
@@ -160,8 +158,21 @@ func (c *Checker) Evaluate(ctx context.Context) Report {
 			}
 		}
 		r.Idle = running == 0
-
-		stale := r.Idle
+		if r.Idle {
+			c.services = nil
+		} else if c.services == nil {
+			svcs, err := c.d.Compose.Services(ctx)
+			if err != nil {
+				dockerErr = err
+			} else if len(svcs) > 0 {
+				c.services = svcs
+			}
+		}
+	}
+	if dockerErr != nil {
+		r.Failures = append(r.Failures, Failure{"docker", dockerErr.Error()})
+	} else {
+		stale := false
 		for _, svc := range c.services {
 			var found *compose.Container
 			for i := range containers {
@@ -173,6 +184,7 @@ func (c *Checker) Evaluate(ctx context.Context) Report {
 			switch {
 			case found == nil:
 				r.Failures = append(r.Failures, Failure{"containers", svc + ": missing"})
+				r.Transition = true
 				stale = true
 			case found.State != "running":
 				r.Failures = append(r.Failures, Failure{"containers", svc + ": state=" + found.State})
@@ -212,12 +224,14 @@ func (c *Checker) Evaluate(ctx context.Context) Report {
 	// 5. C4: HTTP check.
 	if c.cfg.Checks.HTTP.URL != "" {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.cfg.Checks.HTTP.URL, nil)
+		// The URL may carry credentials: keep it out of failure details,
+		// which reach logs and webhook events.
 		if err != nil {
-			r.Failures = append(r.Failures, Failure{"http", err.Error()})
+			r.Failures = append(r.Failures, Failure{"http", notify.RedactURL(err).Error()})
 		} else {
 			resp, err := c.d.HTTP.Do(req)
 			if err != nil {
-				r.Failures = append(r.Failures, Failure{"http", err.Error()})
+				r.Failures = append(r.Failures, Failure{"http", notify.RedactURL(err).Error()})
 			} else {
 				accepted := false
 				for _, s := range c.cfg.Checks.HTTP.AcceptStatus {

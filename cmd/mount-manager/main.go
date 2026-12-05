@@ -147,10 +147,20 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 
 	deps := buildDeps(cfg)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// docker commands run in their own process group, out of reach of a
+	// terminal's Ctrl-C: cancel them on the first signal; a second one
+	// kills this process as usual.
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(sigCtx, stop)
+	ctx, cancel := context.WithTimeout(sigCtx, 5*time.Minute)
 	defer cancel()
 
 	rep := health.New(cfg, deps.health).Evaluate(ctx)
+	if sigCtx.Err() != nil {
+		fmt.Fprintln(stderr, "check interrupted")
+		return 130
+	}
 
 	status := "failing"
 	switch {
@@ -205,6 +215,9 @@ func runRun(args []string, stdout, stderr io.Writer) int {
 	}
 	for _, w := range filePermWarnings(*cfgPath, cfg) {
 		log.Warn(w)
+	}
+	if cfg.Checks.Exec.Service == "" {
+		log.Warn("checks.exec disabled: a service container whose view of the mount went stale (e.g. superdufs after a restart of rclone-mount) is not detected")
 	}
 
 	deps := buildDeps(cfg)

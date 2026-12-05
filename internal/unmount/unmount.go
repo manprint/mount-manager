@@ -32,9 +32,17 @@ func AbortConnection(dev uint64) error {
 	return fmt.Errorf("abort fuse connection %d: %w", dev, err)
 }
 
-// Detach performs a lazy unmount (MNT_DETACH) of path.
+// umountNoFollow is UMOUNT_NOFOLLOW from linux/fs.h (not in package syscall).
+const umountNoFollow = 0x8
+
+// unmountFn is syscall.Unmount, overridable in tests.
+var unmountFn = syscall.Unmount
+
+// Detach performs a lazy unmount (MNT_DETACH) of path. UMOUNT_NOFOLLOW keeps
+// a last path component swapped for a symlink from redirecting the unmount
+// to another mount.
 func Detach(path string) error {
-	return classify(syscall.Unmount(path, syscall.MNT_DETACH), path)
+	return classify(unmountFn(path, syscall.MNT_DETACH|umountNoFollow), path)
 }
 
 // classify translates a raw Unmount error into a package error, treating

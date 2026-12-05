@@ -46,6 +46,8 @@ type fakeRecovery struct {
 	errIdx       int
 	cleanupCalls []bool
 	cleanupErr   error
+	// cleanupNone makes CleanupMount find nothing to detach.
+	cleanupNone bool
 }
 
 func (f *fakeRecovery) Recover(ctx context.Context, attempt int, abortFirst bool) error {
@@ -63,9 +65,9 @@ func (f *fakeRecovery) Recover(ctx context.Context, attempt int, abortFirst bool
 	return err
 }
 
-func (f *fakeRecovery) CleanupMount(ctx context.Context, abort bool) error {
+func (f *fakeRecovery) CleanupMount(ctx context.Context, abort bool) (bool, error) {
 	f.cleanupCalls = append(f.cleanupCalls, abort)
-	return f.cleanupErr
+	return f.cleanupErr == nil && !f.cleanupNone, f.cleanupErr
 }
 
 type fakeClock struct{ now time.Time }
@@ -134,6 +136,19 @@ func probeFailReport() health.Report {
 func httpFailReport() health.Report {
 	return health.Report{Failures: []health.Failure{{Check: "http", Detail: "status 500"}}}
 }
+
+// transitionReport is a `down` in progress: superdufs already removed while
+// rclone-mount still runs.
+func transitionReport() health.Report {
+	return health.Report{Transition: true, Containers: 1, Failures: []health.Failure{
+		{Check: "containers", Detail: "superdufs: missing"},
+		{Check: "http", Detail: "connection refused"},
+	}}
+}
+
+// stoppedReport is an idle stack whose containers still exist (stopped, not
+// removed).
+func stoppedReport() health.Report { return health.Report{Idle: true, Containers: 2} }
 
 func eventNames(events []notify.Event) []string {
 	names := make([]string, len(events))
@@ -1093,5 +1108,237 @@ func TestMonitoringStartingNotCounted(t *testing.T) {
 	sup.Step(context.Background()) // third counted failure
 	if len(rec.calls) != 1 {
 		t.Fatalf("Recover calls = %d, want 1", len(rec.calls))
+	}
+}
+
+func TestWaitingStaleMountGoneNoEvent(t *testing.T) {
+	// The mount vanished between Evaluate and the cleanup: nothing was
+	// detached, so no stale_mount_cleaned.
+	n := &recNotifier{}
+	rec := &fakeRecovery{cleanupNone: true}
+	sup := newSup(testConfig(), &fakeHealth{reports: []health.Report{staleReport()}}, rec, &fakeClock{now: baseTime}, n)
+	sup.Start()
+	sup.Step(context.Background())
+	if len(rec.cleanupCalls) != 1 {
+		t.Fatalf("cleanupCalls = %v, want 1 call", rec.cleanupCalls)
+	}
+	if got := eventNames(n.all()); !sliceEq(got, []string{"startup", "waiting"}) {
+		t.Fatalf("events = %v, want no stale_mount_cleaned", got)
+	}
+}
+
+func TestStaleCleanupErrorLoggedAgainAfterStaleEnds(t *testing.T) {
+	h := &fakeHealth{reports: []health.Report{staleReport(), staleReport(), idleReport(), staleReport()}}
+	rec := &fakeRecovery{cleanupErr: errFake("permission denied")}
+	logs := &lockedBuffer{}
+	sup := New(Options{
+		Config: testConfig(), Health: h, Recovery: rec, Notifier: &recNotifier{}, Clock: &fakeClock{now: baseTime},
+		Log:  slog.New(slog.NewTextHandler(logs, nil)),
+		Host: "host1", Version: "1.0.0",
+	})
+	sup.Start()
+	for i := 0; i < 4; i++ {
+		sup.Step(context.Background())
+	}
+	if c := logs.count("stale mount cleanup failed"); c != 2 {
+		t.Fatalf("error logged %d times, want 2 (again for a new stale mount)", c)
+	}
+}
+
+func TestBackoffDefersRetryDuringComposeOperation(t *testing.T) {
+	for name, r := range map[string]health.Report{"starting": startingReport(), "transition": transitionReport()} {
+		t.Run(name, func(t *testing.T) {
+			sup, rec, clk, _ := backoffAfterFailedRecovery(t, r, r, httpFailReport())
+			for _, at := range []time.Duration{10 * time.Second, 20 * time.Second} {
+				clk.now = baseTime.Add(at)
+				if d := sup.Step(context.Background()); d != 10*time.Second {
+					t.Fatalf("duration = %v, want check interval 10s", d)
+				}
+			}
+			if len(rec.calls) != 1 || sup.State() != StateBackoff {
+				t.Fatalf("recover calls = %d, state = %v; want 1, StateBackoff (retry deferred)", len(rec.calls), sup.State())
+			}
+			clk.now = baseTime.Add(30 * time.Second)
+			sup.Step(context.Background()) // operation over, still failing: retry
+			if len(rec.calls) != 2 || rec.calls[1].attempt != 2 {
+				t.Fatalf("recover calls = %v, want a second attempt numbered 2", rec.calls)
+			}
+		})
+	}
+}
+
+func TestMonitoringDownInProgressNoRecovery(t *testing.T) {
+	// A manual `down` removes superdufs first and stops rclone-mount last:
+	// the reports in between must not reach the threshold (I-1).
+	clk := &fakeClock{now: baseTime}
+	n := &recNotifier{}
+	h := &fakeHealth{reports: []health.Report{
+		okReport(), httpFailReport(),
+		transitionReport(), transitionReport(), transitionReport(), transitionReport(),
+		idleReport(),
+	}}
+	rec := &fakeRecovery{}
+	sup := newSup(testConfig(), h, rec, clk, n)
+	sup.Start()
+	for i := 0; i < 7; i++ {
+		sup.Step(context.Background())
+		clk.now = clk.now.Add(10 * time.Second)
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("Recover calls = %v, want none during a down in progress", rec.calls)
+	}
+	if got := eventNames(n.all()); !sliceEq(got, []string{"startup", "waiting", "stack_up", "stack_stopped"}) {
+		t.Fatalf("events = %v, want startup, waiting, stack_up, stack_stopped", got)
+	}
+}
+
+func TestMonitoringTransitionBoundedByStartupGrace(t *testing.T) {
+	// A container removed by hand while the rest keeps running: once
+	// startup_grace has passed, the missing service counts as a failure.
+	clk := &fakeClock{now: baseTime}
+	h := &fakeHealth{reports: []health.Report{okReport(), transitionReport()}}
+	rec := &fakeRecovery{}
+	sup := newSup(testConfig(), h, rec, clk, &recNotifier{})
+	sup.Start()
+	sup.Step(context.Background()) // ok -> monitoring
+	step := func(sec int) {
+		clk.now = baseTime.Add(time.Duration(sec) * time.Second)
+		sup.Step(context.Background())
+	}
+	for sec := 10; sec <= 140; sec += 10 { // transition from 10s: held through 120s, counted at 130s and 140s
+		step(sec)
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("Recover calls = %v, want none before the third counted failure", rec.calls)
+	}
+	step(150)
+	if len(rec.calls) != 1 || rec.calls[0].abortFirst {
+		t.Fatalf("Recover calls = %v, want one without abortFirst", rec.calls)
+	}
+}
+
+func TestWaitingGraceCannotFireDuringTransition(t *testing.T) {
+	clk := &fakeClock{now: baseTime}
+	h := &fakeHealth{reports: []health.Report{probeFailReport(), transitionReport(), transitionReport(), idleReport()}}
+	rec := &fakeRecovery{}
+	sup := newSup(testConfig(), h, rec, clk, &recNotifier{})
+	sup.Start()
+	for _, sec := range []int{0, 110, 130, 140} { // grace from 0s expires at 120s, during the transition
+		clk.now = baseTime.Add(time.Duration(sec) * time.Second)
+		sup.Step(context.Background())
+	}
+	if len(rec.calls) != 0 || sup.State() != Waiting {
+		t.Fatalf("recover calls = %v, state = %v; want none, Waiting", rec.calls, sup.State())
+	}
+}
+
+func TestWaitingTransitionBoundedByStartupGrace(t *testing.T) {
+	clk := &fakeClock{now: baseTime}
+	h := &fakeHealth{reports: []health.Report{transitionReport()}}
+	rec := &fakeRecovery{}
+	sup := newSup(testConfig(), h, rec, clk, &recNotifier{})
+	sup.Start()
+	for _, sec := range []int{0, 60, 119} {
+		clk.now = baseTime.Add(time.Duration(sec) * time.Second)
+		sup.Step(context.Background())
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("Recover called within startup_grace")
+	}
+	clk.now = baseTime.Add(120 * time.Second)
+	sup.Step(context.Background())
+	if len(rec.calls) != 1 {
+		t.Fatalf("Recover calls = %d, want 1 once the transition outlasts startup_grace", len(rec.calls))
+	}
+}
+
+func TestVerifyingDeadlineHeldDuringTransition(t *testing.T) {
+	clk := &fakeClock{now: baseTime}
+	n := &recNotifier{}
+	h := &fakeHealth{reports: []health.Report{
+		okReport(), httpFailReport(), httpFailReport(), httpFailReport(), // -> verifying, deadline +120s
+		transitionReport(), idleReport(),
+	}}
+	rec := &fakeRecovery{}
+	sup := newSup(testConfig(), h, rec, clk, n)
+	sup.Start()
+	for i := 0; i < 4; i++ {
+		sup.Step(context.Background())
+	}
+	clk.now = baseTime.Add(120 * time.Second)
+	sup.Step(context.Background()) // deadline reached during a down in progress
+	if sup.State() != Verifying {
+		t.Fatalf("state = %v, want Verifying (deadline held)", sup.State())
+	}
+	clk.now = baseTime.Add(130 * time.Second)
+	sup.Step(context.Background())
+	if sup.State() != Waiting || len(rec.calls) != 1 {
+		t.Fatalf("state = %v, recover calls = %d; want Waiting, 1", sup.State(), len(rec.calls))
+	}
+	for _, e := range n.all() {
+		if e.Event == notify.EventRecoveryFailed {
+			t.Fatalf("recovery_failed emitted during a transition: %+v", e)
+		}
+	}
+}
+
+func TestDockerOutageWhileUpRestoresStoppedStack(t *testing.T) {
+	// e.g. a docker daemon restart: containers stopped, superdufs not
+	// restored because of a stale mount.
+	n := &recNotifier{}
+	h := &fakeHealth{reports: []health.Report{okReport(), dockerDownReport(), dockerDownReport(), stoppedReport()}}
+	rec := &fakeRecovery{}
+	sup := newSup(testConfig(), h, rec, &fakeClock{now: baseTime}, n)
+	sup.Start()
+	for i := 0; i < 4; i++ {
+		sup.Step(context.Background())
+	}
+	if len(rec.calls) != 1 || rec.calls[0] != (recoverCall{attempt: 1, abortFirst: true}) {
+		t.Fatalf("recover calls = %v, want [{1 true}]", rec.calls)
+	}
+	want := []string{"startup", "waiting", "stack_up", "failure_detected", "recovery_started"}
+	if got := eventNames(n.all()); !sliceEq(got, want) {
+		t.Fatalf("events = %v, want %v", got, want)
+	}
+}
+
+func TestDockerOutageWhileVerifyingRestoresStoppedStack(t *testing.T) {
+	h := &fakeHealth{reports: []health.Report{
+		okReport(), httpFailReport(), httpFailReport(), httpFailReport(), // -> verifying, attempt 1
+		dockerDownReport(), stoppedReport(),
+	}}
+	rec := &fakeRecovery{}
+	sup := newSup(testConfig(), h, rec, &fakeClock{now: baseTime}, &recNotifier{})
+	sup.Start()
+	for i := 0; i < 6; i++ {
+		sup.Step(context.Background())
+	}
+	if len(rec.calls) != 2 || rec.calls[1] != (recoverCall{attempt: 2, abortFirst: true}) {
+		t.Fatalf("recover calls = %v, want a second attempt {2 true}", rec.calls)
+	}
+}
+
+func TestDockerOutageIdleNotRestoredWhenRemovedOrNotUp(t *testing.T) {
+	cases := map[string][]health.Report{
+		// a manual `down` removes the containers
+		"removed after outage while up": {okReport(), dockerDownReport(), idleReport()},
+		// the first report after the outage decides
+		"stopped later": {okReport(), dockerDownReport(), httpFailReport(), stoppedReport()},
+		// the stack was not up when docker went away
+		"outage while idle": {stoppedReport(), dockerDownReport(), stoppedReport()},
+	}
+	for name, reports := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := &fakeHealth{reports: reports}
+			rec := &fakeRecovery{}
+			sup := newSup(testConfig(), h, rec, &fakeClock{now: baseTime}, &recNotifier{})
+			sup.Start()
+			for range reports {
+				sup.Step(context.Background())
+			}
+			if len(rec.calls) != 0 || sup.State() != Waiting {
+				t.Fatalf("recover calls = %v, state = %v; want none, Waiting", rec.calls, sup.State())
+			}
+		})
 	}
 }

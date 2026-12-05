@@ -365,6 +365,51 @@ func TestEvaluateContainerMissing(t *testing.T) {
 	if !found {
 		t.Fatalf("Failures = %+v, want to contain %+v", r.Failures, want)
 	}
+	if !r.Transition {
+		t.Fatalf("Transition = false, want true (service missing while another runs)")
+	}
+}
+
+func TestEvaluateTransitionOnlyWhileSomethingRuns(t *testing.T) {
+	cases := []struct {
+		name string
+		ps   []compose.Container
+		want bool
+	}{
+		{"all present", []compose.Container{
+			{Service: "rclone-mount", State: "running"}, {Service: "superdufs", State: "exited"},
+		}, false},
+		{"missing, other running", []compose.Container{{Service: "rclone-mount", State: "running"}}, true},
+		{"missing, other restarting", []compose.Container{{Service: "superdufs", State: "restarting"}}, true},
+		{"missing, other exited (idle)", []compose.Container{{Service: "rclone-mount", State: "exited"}}, false},
+		{"no containers (idle)", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fc := &fakeCompose{
+				servicesFn: defaultServicesFn,
+				psFn:       func(ctx context.Context) ([]compose.Container, error) { return tc.ps, nil },
+			}
+			c := New(baseConfig(), Deps{Mounts: mountsOK, Probe: (&probeSpy{result: probe.Result{OK: true}}).fn, Compose: fc})
+			r := c.Evaluate(context.Background())
+			if r.Transition != tc.want || r.Containers != len(tc.ps) {
+				t.Fatalf("Transition = %v, Containers = %d; want %v, %d (report %+v)", r.Transition, r.Containers, tc.want, len(tc.ps), r)
+			}
+		})
+	}
+}
+
+func TestEvaluateIdleSkipsServices(t *testing.T) {
+	fc := &fakeCompose{servicesFn: defaultServicesFn, psFn: emptyPSFn}
+	c := New(baseConfig(), Deps{Mounts: mountsMissing, Probe: (&probeSpy{}).fn, Compose: fc})
+	for i := 0; i < 3; i++ {
+		if r := c.Evaluate(context.Background()); !r.Idle {
+			t.Fatalf("Idle = false, want true")
+		}
+	}
+	if fc.servicesCalls != 0 || fc.psCalls != 3 {
+		t.Fatalf("Services calls = %d, PS calls = %d; want 0, 3", fc.servicesCalls, fc.psCalls)
+	}
 }
 
 func TestEvaluateServicesErrorNotIdle(t *testing.T) {
@@ -373,9 +418,7 @@ func TestEvaluateServicesErrorNotIdle(t *testing.T) {
 		servicesFn: func(ctx context.Context) ([]string, error) {
 			return nil, errors.New("config broken")
 		},
-		psFn: func(ctx context.Context) ([]compose.Container, error) {
-			return nil, nil
-		},
+		psFn: runningContainersFn,
 	}
 	sp := &probeSpy{result: probe.Result{OK: true}}
 
@@ -386,11 +429,8 @@ func TestEvaluateServicesErrorNotIdle(t *testing.T) {
 	})
 	r := c.Evaluate(context.Background())
 
-	if r.Idle {
-		t.Fatalf("Idle = true, want false when Services fails")
-	}
-	if fc.psCalls != 0 {
-		t.Fatalf("PS calls = %d, want 0 after Services error", fc.psCalls)
+	if r.Idle || r.OK {
+		t.Fatalf("Idle = %v, OK = %v; want both false when Services fails", r.Idle, r.OK)
 	}
 	if len(r.Failures) == 0 || r.Failures[len(r.Failures)-1].Check != "docker" {
 		t.Fatalf("Failures = %+v, want a docker failure", r.Failures)
@@ -485,6 +525,38 @@ func TestEvaluateHTTPRejected(t *testing.T) {
 	}
 	if r.HasMountFailure() {
 		t.Fatalf("HasMountFailure() = true, want false")
+	}
+}
+
+func TestEvaluateHTTPErrorOmitsURL(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	host := srv.Listener.Addr().String()
+	srv.Close() // connection refused from now on
+
+	cfg := baseConfig()
+	cfg.Checks.HTTP.URL = "http://user:s3cret@" + host + "/p4th?token=t0ken"
+	fc := &fakeCompose{servicesFn: defaultServicesFn, psFn: runningContainersFn}
+	c := New(cfg, Deps{
+		Mounts:  mountsOK,
+		Probe:   (&probeSpy{result: probe.Result{OK: true}}).fn,
+		Compose: fc,
+		HTTP:    &http.Client{},
+	})
+	r := c.Evaluate(context.Background())
+
+	var detail string
+	for _, f := range r.Failures {
+		if f.Check == "http" {
+			detail = f.Detail
+		}
+	}
+	if detail == "" {
+		t.Fatalf("Failures = %+v, want an http failure", r.Failures)
+	}
+	for _, secret := range []string{"s3cret", "p4th", "t0ken"} {
+		if strings.Contains(detail, secret) {
+			t.Fatalf("http failure %q leaks the check URL (%s)", detail, secret)
+		}
 	}
 }
 

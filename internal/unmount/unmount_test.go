@@ -51,6 +51,25 @@ func TestAbortConnectionMissingIsNil(t *testing.T) {
 	}
 }
 
+func TestDetachFlags(t *testing.T) {
+	orig := unmountFn
+	defer func() { unmountFn = orig }()
+	var gotPath string
+	var gotFlags int
+	unmountFn = func(path string, flags int) error {
+		gotPath, gotFlags = path, flags
+		return syscall.EBUSY
+	}
+
+	err := Detach("/mnt/mount")
+	if gotPath != "/mnt/mount" || gotFlags != syscall.MNT_DETACH|0x8 {
+		t.Fatalf("unmount(%q, %#x), want (/mnt/mount, MNT_DETACH|UMOUNT_NOFOLLOW)", gotPath, gotFlags)
+	}
+	if !errors.Is(err, syscall.EBUSY) {
+		t.Fatalf("Detach err = %v, want EBUSY", err)
+	}
+}
+
 func TestClassifyDetachError(t *testing.T) {
 	const path = "/mnt/mount"
 	tests := []struct {

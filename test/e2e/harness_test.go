@@ -120,6 +120,10 @@ func newEnv(t *testing.T) *env {
 	if err := os.MkdirAll(e.mountPath, 0o755); err != nil {
 		t.Fatalf("mkdir mymount: %v", err)
 	}
+	// The rclone VFS cache bind has create_host_path: false.
+	if err := os.MkdirAll(filepath.Join(work, "cache"), 0o755); err != nil {
+		t.Fatalf("mkdir cache: %v", err)
+	}
 
 	if os.Geteuid() == 0 {
 		chownAll(t, work)
@@ -155,7 +159,7 @@ func preflight(t *testing.T) {
 	}
 	ln.Close()
 
-	images := []string{"rclone/rclone:latest", "fabiop85/superdufs:v1.6.1"}
+	images := composeImages(t)
 	// Pull missing images directly so the repository project directory is
 	// never used as a compose project (I-6).
 	for _, img := range images {
@@ -169,6 +173,32 @@ func preflight(t *testing.T) {
 			t.Fatalf("docker pull %s: %v\n%s", img, err, out)
 		}
 	}
+}
+
+// composeImages returns the images of the repository compose.yml, read as
+// plain YAML (never as a compose project, I-6).
+func composeImages(t *testing.T) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(repoRoot(), "compose.yml"))
+	if err != nil {
+		t.Fatalf("read compose.yml: %v", err)
+	}
+	var doc struct {
+		Services map[string]struct {
+			Image string `yaml:"image"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("parse compose.yml: %v", err)
+	}
+	var images []string
+	for name, s := range doc.Services {
+		if s.Image == "" {
+			t.Fatalf("compose.yml: service %s has no image", name)
+		}
+		images = append(images, s.Image)
+	}
+	return images
 }
 
 // copyFile copies src to dst byte-for-byte.

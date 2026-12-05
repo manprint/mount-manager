@@ -229,7 +229,7 @@ func TestRecoverUpFails(t *testing.T) {
 func TestCleanupRefusesForeignFSType(t *testing.T) {
 	// A foreign mount stacked on top of the FUSE mount: never touched (I-2).
 	h := newHarness([][]mountinfo.Entry{{fuseEntry, ext4Entry}})
-	err := h.rec.CleanupMount(context.Background(), true)
+	_, err := h.rec.CleanupMount(context.Background(), true)
 	if err == nil || !strings.Contains(err.Error(), "refusing") {
 		t.Fatalf("err = %v, want to contain %q", err, "refusing")
 	}
@@ -242,7 +242,7 @@ func TestCleanupForeignUnderlayOnly(t *testing.T) {
 	// mount_path is itself a mountpoint (e.g. self-bind + make-rshared) and
 	// no FUSE mount is left: nothing to clean, the underlay is not touched.
 	h := newHarness([][]mountinfo.Entry{{ext4Entry}})
-	if err := h.rec.CleanupMount(context.Background(), true); err != nil {
+	if _, err := h.rec.CleanupMount(context.Background(), true); err != nil {
 		t.Fatalf("CleanupMount: %v", err)
 	}
 	if countOf(h.seq, "detach") != 0 {
@@ -252,7 +252,7 @@ func TestCleanupForeignUnderlayOnly(t *testing.T) {
 
 func TestCleanupFuseOverForeignUnderlay(t *testing.T) {
 	h := newHarness([][]mountinfo.Entry{{ext4Entry, fuseEntry}, {ext4Entry}})
-	if err := h.rec.CleanupMount(context.Background(), true); err != nil {
+	if _, err := h.rec.CleanupMount(context.Background(), true); err != nil {
 		t.Fatalf("CleanupMount: %v", err)
 	}
 	want := []string{"abort 58", "detach"}
@@ -275,7 +275,7 @@ func TestRecoverWithForeignUnderlay(t *testing.T) {
 func TestCleanupAbortErrorContinues(t *testing.T) {
 	h := newHarness([][]mountinfo.Entry{{fuseEntry}, {}})
 	h.abortErr = errors.New("abort failed")
-	if err := h.rec.CleanupMount(context.Background(), true); err != nil {
+	if _, err := h.rec.CleanupMount(context.Background(), true); err != nil {
 		t.Fatalf("CleanupMount: %v", err)
 	}
 	ai, di := indexOf(h.seq, "abort 58"), indexOf(h.seq, "detach")
@@ -288,7 +288,7 @@ func TestCleanupDetachErrorReturned(t *testing.T) {
 	busy := errors.New("busy")
 	h := newHarness([][]mountinfo.Entry{{fuseEntry}})
 	h.detachErr = busy
-	if err := h.rec.CleanupMount(context.Background(), false); !errors.Is(err, busy) {
+	if _, err := h.rec.CleanupMount(context.Background(), false); !errors.Is(err, busy) {
 		t.Fatalf("CleanupMount err = %v, want %v", err, busy)
 	}
 
@@ -305,9 +305,9 @@ func TestCleanupDetachErrorReturned(t *testing.T) {
 
 func TestCleanupStackedMounts(t *testing.T) {
 	h := newHarness([][]mountinfo.Entry{{fuseEntry, fuseEntry2}, {fuseEntry2}, {}})
-	err := h.rec.CleanupMount(context.Background(), false)
-	if err != nil {
-		t.Fatalf("CleanupMount: %v", err)
+	detached, err := h.rec.CleanupMount(context.Background(), false)
+	if err != nil || !detached {
+		t.Fatalf("CleanupMount = %v, %v; want true, nil", detached, err)
 	}
 	if countOf(h.seq, "detach") != 2 {
 		t.Errorf("expected 2 detach, seq=%v", h.seq)
@@ -316,7 +316,7 @@ func TestCleanupStackedMounts(t *testing.T) {
 
 func TestCleanupGivesUpAfterMax(t *testing.T) {
 	h := newHarness([][]mountinfo.Entry{{fuseEntry}})
-	err := h.rec.CleanupMount(context.Background(), false)
+	_, err := h.rec.CleanupMount(context.Background(), false)
 	if err == nil || !strings.Contains(err.Error(), "still present") {
 		t.Fatalf("err = %v, want to contain %q", err, "still present")
 	}
@@ -327,9 +327,9 @@ func TestCleanupGivesUpAfterMax(t *testing.T) {
 
 func TestCleanupNoMount(t *testing.T) {
 	h := newHarness([][]mountinfo.Entry{{}})
-	err := h.rec.CleanupMount(context.Background(), true)
-	if err != nil {
-		t.Fatalf("CleanupMount: %v", err)
+	detached, err := h.rec.CleanupMount(context.Background(), true)
+	if err != nil || detached {
+		t.Fatalf("CleanupMount = %v, %v; want false, nil (nothing to detach)", detached, err)
 	}
 	if countOf(h.seq, "detach") != 0 {
 		t.Errorf("expected no detach, seq=%v", h.seq)
@@ -396,7 +396,7 @@ func TestCleanupMountHonorsCanceledContext(t *testing.T) {
 	h := newHarness([][]mountinfo.Entry{{fuseEntry}})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := h.rec.CleanupMount(ctx, true)
+	_, err := h.rec.CleanupMount(ctx, true)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}

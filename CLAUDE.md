@@ -32,4 +32,8 @@ go test -count=1 -race ./...
 
 ## Conventions
 - Behavior changes: update `README.md` (Italian) in the same change; tests first.
+- `compose.yml` changes: keep `test/composefile` in sync (I-9 + hardening: pinned images, `./cache`
+  VFS-cache bind with `create_host_path: false`, owned 1000:1000; the e2e harness creates it).
+- Idle stack never recovered (I-1) except: backoff retry, stack stopped during a docker outage seen
+  while up. A service without container while others run = compose transition (not a failure).
 - Durations validated > 0; compose timeouts >= 1s; errors never log webhook/check URLs.

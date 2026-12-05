@@ -3,7 +3,7 @@ name: rclone-stack-superdufs
 services:
 
   rclone-mount:
-    image: rclone/rclone:latest
+    image: rclone/rclone:1.76.0
     container_name: rclone-mount
     hostname: rclone-mount.noc
     pull_policy: always
@@ -20,6 +20,14 @@ services:
       - apparmor=unconfined
     volumes:
       - ./config:/config:rw
+      # VFS cache on the host: writes not yet uploaded survive the container
+      # being recreated (recovery down/up) and are uploaded on the next start.
+      # Create it owned by 1000:1000 before the first up.
+      - type: bind
+        source: ./cache
+        target: /tmp/rclone
+        bind:
+          create_host_path: false
       - /etc/localtime:/etc/localtime:ro
       - /etc/group:/etc/group:ro
       - /etc/passwd:/etc/passwd:ro
@@ -50,7 +58,6 @@ services:
       - --umask=0002
       - --file-perms=0777
       - --dir-perms=0777
-      - --size-only
       - --allow-non-empty
       - --allow-other
       - --cache-dir=/tmp/rclone
@@ -83,6 +90,9 @@ services:
       - "5000:5000"
     volumes:
       - ./mymount:/data
+    logging:
+      options:
+        max-size: "10m"
     command: >-
       /data
       -A

@@ -65,7 +65,10 @@ const maxStderr = 500
 func (c *Client) run(ctx context.Context, timeout time.Duration, sub string, args ...string) ([]byte, error) {
 	stdout, stderr, err := c.Runner.Run(ctx, timeout, c.Docker, args...)
 	if err != nil {
-		return stdout, fmt.Errorf("docker %s: %w: %s", sub, err, stderrTail(stderr))
+		if tail := stderrTail(stderr); tail != "" {
+			return stdout, fmt.Errorf("docker %s: %w: %s", sub, err, tail)
+		}
+		return stdout, fmt.Errorf("docker %s: %w", sub, err)
 	}
 	return stdout, nil
 }

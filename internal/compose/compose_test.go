@@ -209,6 +209,14 @@ func TestRunErrorIncludesStderr(t *testing.T) {
 	}
 }
 
+func TestRunErrorEmptyStderr(t *testing.T) {
+	r := &fakeRunner{stderr: []byte(" \n"), err: errors.New("exit status 1")}
+	err := newTestClient(r).Down(context.Background(), 30*time.Second)
+	if err == nil || err.Error() != "docker compose down: exit status 1" {
+		t.Fatalf("err = %q, want %q", err, "docker compose down: exit status 1")
+	}
+}
+
 func TestRunErrorKeepsStderrTail(t *testing.T) {
 	// Compose prints progress first and the actual error last.
 	stderr := strings.Repeat(" Container x Starting\n", 100) + "dependency failed to start: container rclone-mount is unhealthy\n"
