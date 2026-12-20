@@ -171,7 +171,7 @@ Modifiche di robustezza rispetto allo stack di base (verificate da `TestComposeH
   ```
   La cache occupa fino a `--vfs-cache-max-size` (3G, superabile temporaneamente da file aperti o non
   ancora caricati) sul filesystem della directory di progetto.
-- **immagine rclone fissata** (`rclone/rclone:1.76.0` invece di `latest`): un `up` manuale
+- **immagine rclone fissata** (`rclone/rclone:1.76.1` invece di `latest`): un `up` manuale
   (`pull_policy: always`) non cambia più versione in modo implicito. Per aggiornare: cambiare il tag,
   poi `docker compose pull` e `docker compose up -d`.
 - **rotazione dei log di `superdufs`** (`max-size: 10m`, come `rclone-mount`).
@@ -312,13 +312,13 @@ L'installazione è manuale; non esiste un installer automatico.
    [release GitHub](https://github.com/manprint/mount-manager/releases) (`linux-amd64` o `linux-arm64`,
    con `SHA256SUMS`):
    ```
-   curl -fsSLO https://github.com/manprint/mount-manager/releases/download/v1.2.0/mount-manager-linux-amd64
-   curl -fsSLO https://github.com/manprint/mount-manager/releases/download/v1.2.0/SHA256SUMS
+   curl -fsSLO https://github.com/manprint/mount-manager/releases/download/v1.2.1/mount-manager-linux-amd64
+   curl -fsSLO https://github.com/manprint/mount-manager/releases/download/v1.2.1/SHA256SUMS
    sha256sum --ignore-missing -c SHA256SUMS
    mkdir -p bin && mv mount-manager-linux-amd64 bin/mount-manager
    ```
    oppure compilandolo (Go 1.27; con `GOTOOLCHAIN=auto` il comando `go` scarica da solo la toolchain
-   `go1.27.4` indicata in `go.mod`):
+   `go1.27.5` indicata in `go.mod`):
    ```
    go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always)" -o bin/mount-manager ./cmd/mount-manager
    ```
@@ -381,7 +381,7 @@ Precondizioni per gli e2e (non-root e root):
 
 - lo stack di produzione è fermo: nessun container `rclone-mount` o `superdufs` esistente (`docker ps -a`);
 - la porta `127.0.0.1:5000` è libera;
-- le immagini di `compose.yml` (`rclone/rclone:1.76.0`, `fabiop85/superdufs:v1.6.1`) sono presenti (o
+- le immagini di `compose.yml` (`rclone/rclone:1.76.1`, `fabiop85/superdufs:v1.8.0`) sono presenti (o
   scaricabili: il test le scarica automaticamente se mancano);
 - la work dir `test/e2e/.work` sta su un mount con propagazione `shared` (il bind di `rclone-mount` usa
   `rshared`; altrimenti docker risponde `... is mounted on ... but it is not a shared mount`). Se il

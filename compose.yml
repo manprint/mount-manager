@@ -3,7 +3,7 @@ name: rclone-stack-superdufs
 services:
 
   rclone-mount:
-    image: rclone/rclone:1.76.0
+    image: rclone/rclone:1.76.1
     container_name: rclone-mount
     hostname: rclone-mount.noc
     pull_policy: always
@@ -77,7 +77,7 @@ services:
       - --checkers=2
 
   superdufs:
-    image: fabiop85/superdufs:v1.6.1
+    image: fabiop85/superdufs:v1.8.0
     pull_policy: always
     container_name: superdufs
     restart: always
